@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Private chat</title>
+<style>
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{display:flex;flex-direction:column;background:#14323a;color:#f2f7f5;font:16px/1.4 system-ui,sans-serif}
+form{display:flex;gap:8px;padding:12px}
+#join,#wait{flex-direction:column;margin:auto;width:min(100%,340px);text-align:center;padding:12px}
+input,button{font:inherit;padding:12px;border:0;border-radius:10px;min-width:0}
+input{background:#f2f7f5;color:#14323a}
+#text{flex:1}
+button{background:#ffc857;color:#14323a;font-weight:700}
+#log{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding:12px}
+.msg{align-self:flex-start;max-width:80%;background:#23505a;padding:8px 12px;border-radius:14px;white-space:pre-wrap;overflow-wrap:anywhere}
+.mine{align-self:flex-end;background:#ffc857;color:#14323a}
+.msg img{display:block;max-width:100%;border-radius:8px}
+.msg small{display:block;opacity:.7}
+#status{text-align:center;color:#ffc857;padding:0 12px}
+[hidden]{display:none!important}
+body{background:#0f1720}
+header{padding:16px;background:#17222e;font-weight:700;text-align:center}
+#send{align-items:center;background:#17222e}
+#send label{display:flex;cursor:pointer;color:#f2f7f5;padding:8px}
+#send button{background:#6ee7b7}
+#go{background:#6ee7b7}
+#quick{display:flex;gap:8px;padding:8px 12px 0;background:#17222e}
+#quick button{flex:1;background:#22303f;padding:8px}
+.msg{background:#22303f}
+.mine{background:#6ee7b7;color:#0f1720}
+.msg img{display:block;max-width:100%;border-radius:8px}
+.msg small{font-size:12px;text-align:right}
+</style>
+</head>
+<body>
+<form id="join">
+  <h1>Private chat</h1>
+  <input id="name" type="hidden" value="Friend">
+  <input id="room" type="password" autocomplete="off" placeholder="Secret room code (16+ characters)" minlength="16" maxlength="60" pattern="[^/]+" required>
+  <button id="go">Join chat</button>
+</form>
+<div id="wait" hidden><h2>Waiting for your friend</h2><p>The chat opens when they join.</p></div>
+<header>Private chat</header>
+<div id="log" hidden></div>
+<div id="status" role="status"></div>
+<div id="quick" hidden><button type="button">👍</button><button type="button">😂</button><button type="button">❤️</button><button type="button">😮</button></div>
+<form id="send" hidden>
+  <label for="photo" aria-label="Send a photo" ><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg></label>
+  <input id="photo" type="file" accept="image/*" hidden>
+  <input id="text" placeholder="Message" maxlength="400" autocomplete="off">
+  <button>Send</button>
+</form>
+<script type="module">
+import {initializeApp} from "https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js";
+import {getAuth, signInAnonymously} from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
+import {getFirestore, doc, getDoc, setDoc, updateDoc, arrayUnion, collection, addDoc, deleteDoc, query, orderBy, limitToLast, onSnapshot, serverTimestamp} from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
+
+// Replace with the config from Firebase console > Project settings > Your apps
+const firebaseConfig = {
+  apiKey: "AIzaSyBMIeLiLfGOZRqzoEvtPXT40jbQ3EK5_XE",
+  authDomain: "web-app-68fd4.firebaseapp.com",
+  projectId: "web-app-68fd4",
+  appId: "1:195362494823:web:b455cb7b8540ebad8d37c2"
+};
+
+const $ = id => document.getElementById(id);
+document.querySelector("header").hidden = true;
+for (const b of $("quick").children) b.onclick = () => { $("text").value += b.textContent; };
+const say = t => $("status").textContent = t;
+
+// The room ID and message key both come from the code. Neither the code nor the key is uploaded.
+async function secrets(code) {
+  const enc = new TextEncoder();
+  const base = await crypto.subtle.importKey("raw", enc.encode(code), "PBKDF2", false, ["deriveBits"]);
+  const bits = new Uint8Array(await crypto.subtle.deriveBits(
+    {name: "PBKDF2", hash: "SHA-256", salt: enc.encode("private-chat-v2"), iterations: 600000}, base, 512));
+  const id = Array.from(bits.slice(0, 32), b => b.toString(16).padStart(2, "0")).join("");
+  const key = await crypto.subtle.importKey("raw", bits.slice(32), "AES-GCM", false, ["encrypt", "decrypt"]);
+  return {id, key};
+}
+async function seal(key, text) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = new Uint8Array(await crypto.subtle.encrypt({name: "AES-GCM", iv}, key, new TextEncoder().encode(text)));
+  let raw = "";
+  for (const b of iv) raw += String.fromCharCode(b);
+  for (const b of data) raw += String.fromCharCode(b);
+  return btoa(raw);
+}
+async function unseal(key, sealed) {
+  if (!sealed) return "";
+  try {
+    const raw = Uint8Array.from(atob(sealed), c => c.charCodeAt(0));
+    const data = await crypto.subtle.decrypt({name: "AES-GCM", iv: raw.slice(0, 12)}, key, raw.slice(12));
+    return new TextDecoder().decode(data);
+  } catch {
+    return "(cannot read this message)";
+  }
+}
+function view(s) {
+  $("join").hidden = s !== "join";
+  $("wait").hidden = s !== "wait";
+  $("log").hidden = $("send").hidden = $("quick").hidden = s !== "chat";
+  document.querySelector("header").hidden = s !== "chat";
+  if (s === "chat") $("log").scrollTop = $("log").scrollHeight;
+}
+
+async function shrink(file) {
+  const img = new Image();
+  img.src = URL.createObjectURL(file);
+  await img.decode();
+  const canvas = document.createElement("canvas");
+  for (let side = 1000; side >= 250; side /= 2) {
+    const k = Math.min(1, side / Math.max(img.width, img.height));
+    canvas.width = Math.max(1, Math.round(img.width * k));
+    canvas.height = Math.max(1, Math.round(img.height * k));
+    canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+    const data = canvas.toDataURL("image/jpeg", 0.7);
+    if (data.length <= 290000) { URL.revokeObjectURL(img.src); return data; }
+  }
+  throw new Error("Photo too large");
+}
+
+$("room").value = decodeURIComponent(location.hash.slice(1));
+
+$("join").onsubmit = async e => {
+  e.preventDefault();
+  const name = $("name").value.trim(), code = $("room").value.trim();
+  if (!name || code.length < 16) return say("Use a code of 16 or more characters.");
+  $("go").disabled = true; say("Connecting…");
+  try {
+    const app = initializeApp(firebaseConfig);
+    const {user} = await signInAnonymously(getAuth(app));
+    const db = getFirestore(app);
+    const {id, key} = await secrets(code);
+    const room = doc(db, "rooms", id);
+    const snap = await getDoc(room);
+    if (!snap.exists()) await setDoc(room, {members: [user.uid]});
+    else if (!snap.data().members.includes(user.uid)) {
+      if (snap.data().members.length >= 2) throw new Error("This room already has two people.");
+      await updateDoc(room, {members: arrayUnion(user.uid)});
+    }
+    say(""); view("wait");
+    const fail = err => say("Connection error: " + err.code);
+    const messages = collection(room, "messages");
+    onSnapshot(room, s => view(s.data().members.length < 2 ? "wait" : "chat"), fail);
+    onSnapshot(query(messages, orderBy("at"), limitToLast(30)), async s => {
+      const list = await Promise.all(s.docs.map(async d => {
+        const m = d.data();
+        return {...m, ref: d.ref, text: await unseal(key, m.text), image: await unseal(key, m.image)};
+      }));
+      $("log").replaceChildren(...list.map(m => {
+        const box = document.createElement("div"), info = document.createElement("small");
+        box.className = "msg" + (m.uid === user.uid ? " mine" : "");
+        info.textContent = m.at ? m.at.toDate().toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}) : "Sending…";
+        box.append(m.text);
+        if (m.uid === user.uid) box.onclick = () => {
+          if (confirm("Delete this message for both of you?")) deleteDoc(m.ref).catch(() => say("Could not delete."));
+        };
+        if (m.image.startsWith("data:image/jpeg")) {
+          const pic = new Image();
+          pic.alt = "Photo";
+          pic.onload = () => $("log").scrollTop = $("log").scrollHeight;
+          pic.src = m.image;
+          box.append(pic);
+        }
+        box.append(info);
+        return box;
+      }));
+      $("log").scrollTop = $("log").scrollHeight;
+    }, fail);
+    $("photo").onchange = async () => {
+      const file = $("photo").files[0];
+      if (!file) return;
+      say("Sending photo…");
+      try {
+        const image = await shrink(file);
+        await addDoc(messages, {uid: user.uid, name, text: "", image: await seal(key, image), at: serverTimestamp()});
+        say("");
+      } catch {
+        say("Photo not sent.");
+      }
+      $("photo").value = "";
+    };
+    $("send").onsubmit = async ev => {
+      ev.preventDefault();
+      const text = $("text").value.trim();
+      if (!text) return;
+      $("text").value = ""; say("");
+      addDoc(messages, {uid: user.uid, name, text: await seal(key, text), at: serverTimestamp()})
+        .catch(() => { $("text").value = text; say("Message not sent."); });
+    };
+  } catch (err) {
+    say(err.code || err.message);
+    $("go").disabled = false;
+  }
+};
+</script>
+</body>
+</html>
